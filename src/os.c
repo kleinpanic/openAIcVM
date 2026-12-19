@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include "os.h"
+#include "vm.h"
 
 #define INPUT_SIZE 128
 #define FILE_CONTENT_SIZE 1024
@@ -75,42 +76,92 @@ int save_state(const char *filename) {
         perror("fopen for save_state");
         return -1;
     }
-    const char header[7] = "OSSTATE";
-    fwrite(header, sizeof(char), 7, f);
+    const char header[7] = {'O', 'S', 'S', 'T', 'A', 'T', 'E'};
     int version = 1;
-    fwrite(&version, sizeof(int), 1, f);
-    fwrite(&fs_node_count, sizeof(int), 1, f);
-    fwrite(&current_dir, sizeof(int), 1, f);
-    fwrite(fs_nodes, sizeof(fs_node_t), fs_node_count, f);
-    fclose(f);
+    int ok = fwrite(header, sizeof(char), 7, f) == 7 &&
+             fwrite(&version, sizeof(int), 1, f) == 1 &&
+             fwrite(&fs_node_count, sizeof(int), 1, f) == 1 &&
+             fwrite(&current_dir, sizeof(int), 1, f) == 1 &&
+             fwrite(fs_nodes, sizeof(fs_node_t), (size_t)fs_node_count, f) == (size_t)fs_node_count;
+    if (fclose(f) != 0) {
+        ok = 0;
+    }
+    if (!ok) {
+        fprintf(stderr, "Error: Failed to write state file %s.\n", filename);
+        return -1;
+    }
+    return 0;
+}
+
+// Check that a loaded file system is internally consistent, so that a
+// corrupted or hand-crafted state file cannot cause out-of-bounds access.
+static int fs_validate(int count, int cwd, fs_node_t *nodes) {
+    if (count < 1 || count > MAX_FS_NODES || cwd < 0 || cwd >= count) {
+        return -1;
+    }
+    if (nodes[0].type != FS_DIR || nodes[0].parent != -1) {
+        return -1;
+    }
+    for (int i = 0; i < count; i++) {
+        fs_node_t *n = &nodes[i];
+        n->name[NAME_SIZE - 1] = '\0';
+        n->content[FILE_CONTENT_SIZE - 1] = '\0';
+        if (n->type != FS_DIR && n->type != FS_FILE) return -1;
+        if (i > 0 && (n->parent < 0 || n->parent >= count || n->parent == i)) return -1;
+        if (n->num_children < 0 || n->num_children > MAX_CHILDREN) return -1;
+        if (n->type == FS_FILE && n->num_children != 0) return -1;
+        for (int c = 0; c < n->num_children; c++) {
+            if (n->children[c] <= 0 || n->children[c] >= count) return -1;
+        }
+    }
+    // Every node's parent chain must reach the root (no cycles).
+    for (int i = 0; i < count; i++) {
+        int p = i, steps = 0;
+        while (p != 0) {
+            if (nodes[p].type != FS_DIR && p != i) return -1;
+            p = nodes[p].parent;
+            if (++steps > count) return -1;
+        }
+    }
+    if (nodes[cwd].type != FS_DIR) return -1;
     return 0;
 }
 
 // Load the OS state from a file with our custom format.
 int load_state(const char *filename) {
+    // Static: fs_node_t is ~1 KiB, so the whole table is too big for the stack.
+    static fs_node_t loaded[MAX_FS_NODES];
     FILE *f = fopen(filename, "rb");
     if (!f) {
         perror("fopen for load_state");
         return -1;
     }
     char header[8] = {0};
-    fread(header, sizeof(char), 7, f);
-    if (strcmp(header, "OSSTATE") != 0) {
+    if (fread(header, sizeof(char), 7, f) != 7 || strcmp(header, "OSSTATE") != 0) {
         fprintf(stderr, "Invalid state file header.\n");
         fclose(f);
         return -1;
     }
     int version;
-    fread(&version, sizeof(int), 1, f);
-    if (version != 1) {
-        fprintf(stderr, "Unsupported state version: %d\n", version);
+    if (fread(&version, sizeof(int), 1, f) != 1 || version != 1) {
+        fprintf(stderr, "Unsupported state version.\n");
         fclose(f);
         return -1;
     }
-    fread(&fs_node_count, sizeof(int), 1, f);
-    fread(&current_dir, sizeof(int), 1, f);
-    fread(fs_nodes, sizeof(fs_node_t), fs_node_count, f);
+    int count, cwd;
+    if (fread(&count, sizeof(int), 1, f) != 1 ||
+        fread(&cwd, sizeof(int), 1, f) != 1 ||
+        count < 1 || count > MAX_FS_NODES ||
+        fread(loaded, sizeof(fs_node_t), (size_t)count, f) != (size_t)count ||
+        fs_validate(count, cwd, loaded) != 0) {
+        fprintf(stderr, "Corrupt or truncated state file.\n");
+        fclose(f);
+        return -1;
+    }
     fclose(f);
+    memcpy(fs_nodes, loaded, sizeof(fs_node_t) * (size_t)count);
+    fs_node_count = count;
+    current_dir = cwd;
     os_state_initialized = 1;
     return 0;
 }
@@ -136,9 +187,12 @@ static int fs_add_node(int parent_index, const char *name, fs_type_t type) {
         printf("Error: A file or directory with that name already exists.\n");
         return -1;
     }
+    if (fs_nodes[parent_index].num_children >= MAX_CHILDREN) {
+        printf("Error: Maximum children reached in this directory.\n");
+        return -1;
+    }
     int new_index = fs_node_count;
-    strncpy(fs_nodes[new_index].name, name, NAME_SIZE - 1);
-    fs_nodes[new_index].name[NAME_SIZE - 1] = '\0';
+    snprintf(fs_nodes[new_index].name, NAME_SIZE, "%s", name);
     fs_nodes[new_index].type = type;
     fs_nodes[new_index].parent = parent_index;
     fs_nodes[new_index].num_children = 0;
@@ -147,10 +201,6 @@ static int fs_add_node(int parent_index, const char *name, fs_type_t type) {
     }
     if (type == FS_FILE) {
         fs_nodes[new_index].content[0] = '\0';
-    }
-    if (fs_nodes[parent_index].num_children >= MAX_CHILDREN) {
-        printf("Error: Maximum children reached in this directory.\n");
-        return -1;
     }
     fs_nodes[parent_index].children[fs_nodes[parent_index].num_children++] = new_index;
     fs_node_count++;
@@ -203,8 +253,7 @@ static int fs_copy_file(int parent_index, const char *src_name, const char *dest
         return -1;
     }
     int dest_index = fs_find_child(parent_index, dest_name);
-    strncpy(fs_nodes[dest_index].content, fs_nodes[src_index].content, FILE_CONTENT_SIZE - 1);
-    fs_nodes[dest_index].content[FILE_CONTENT_SIZE - 1] = '\0';
+    memcpy(fs_nodes[dest_index].content, fs_nodes[src_index].content, FILE_CONTENT_SIZE);
     printf("Copied %s to %s successfully.\n", src_name, dest_name);
     return 0;
 }
@@ -249,8 +298,7 @@ static void fs_edit_file(int file_index) {
             break;
         }
     }
-    strncpy(fs_nodes[file_index].content, new_content, FILE_CONTENT_SIZE - 1);
-    fs_nodes[file_index].content[FILE_CONTENT_SIZE - 1] = '\0';
+    memcpy(fs_nodes[file_index].content, new_content, FILE_CONTENT_SIZE);
     printf("File saved.\n");
 }
 
@@ -261,8 +309,7 @@ static int history_count = 0;
 
 static void add_history(const char *cmd) {
     if (strlen(cmd) == 0) return;
-    strncpy(history[history_count % MAX_HISTORY], cmd, INPUT_SIZE - 1);
-    history[history_count % MAX_HISTORY][INPUT_SIZE - 1] = '\0';
+    snprintf(history[history_count % MAX_HISTORY], INPUT_SIZE, "%s", cmd);
     history_count++;
 }
 
@@ -292,7 +339,7 @@ void run_os(void) {
 
     printf("Entering Nested OS Shell. Type 'exit' to return to VM.\n");
 
-    while (1) {
+    while (!vm_stop_requested) {
         // Check for Control-L (form feed) input to clear screen.
         printf("shell:");
         fs_print_pwd(current_dir);
@@ -309,8 +356,7 @@ void run_os(void) {
 
         // Simulate up-arrow by typing "up".
         if (strcmp(input, "up") == 0 && history_count > 0) {
-            strncpy(input, history[(history_count - 1) % MAX_HISTORY], INPUT_SIZE - 1);
-            input[INPUT_SIZE - 1] = '\0';
+            snprintf(input, INPUT_SIZE, "%s", history[(history_count - 1) % MAX_HISTORY]);
             printf("%s\n", input);
         }
         add_history(input);
@@ -387,7 +433,11 @@ void run_os(void) {
                         continue;
                     file_index = fs_find_child(current_dir, name);
                 }
-                fs_edit_file(file_index);
+                if (fs_nodes[file_index].type != FS_FILE) {
+                    printf("Error: Not a file: %s\n", name);
+                } else {
+                    fs_edit_file(file_index);
+                }
             }
         } else if (strcmp(cmd, "cat") == 0) {
             char *name = strtok(NULL, " ");

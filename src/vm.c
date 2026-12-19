@@ -1,7 +1,16 @@
+#include <limits.h>
 #include <stdio.h>
 #include "vm.h"
 #include "opcodes.h"
 #include "os.h"
+
+volatile sig_atomic_t vm_stop_requested = 0;
+
+// Signed overflow is undefined behaviour in C, so arithmetic is done on
+// unsigned values and converted back (two's-complement wraparound).
+static int wrap_add(int a, int b) { return (int)((unsigned)a + (unsigned)b); }
+static int wrap_sub(int a, int b) { return (int)((unsigned)a - (unsigned)b); }
+static int wrap_mul(int a, int b) { return (int)((unsigned)a * (unsigned)b); }
 
 // Initialize the virtual machine by resetting registers, stack pointer,
 // program counter, and clearing program memory.
@@ -33,7 +42,7 @@ int load_program(VM *vm, const int *program, size_t size) {
 
 // Execute the loaded program.
 void run_vm(VM *vm) {
-    while (vm->pc < vm->program_size) {
+    while (vm->pc < vm->program_size && !vm_stop_requested) {
         int opcode = vm->program[vm->pc];
         switch (opcode) {
             case OP_HALT: {
@@ -99,7 +108,7 @@ void run_vm(VM *vm) {
                     fprintf(stderr, "Error: Invalid register in OP_ADD.\n");
                     return;
                 }
-                vm->registers[reg_dest] += vm->registers[reg_src];
+                vm->registers[reg_dest] = wrap_add(vm->registers[reg_dest], vm->registers[reg_src]);
                 vm->pc += 3;
                 break;
             }
@@ -115,7 +124,7 @@ void run_vm(VM *vm) {
                     fprintf(stderr, "Error: Invalid register in OP_SUB.\n");
                     return;
                 }
-                vm->registers[reg_dest] -= vm->registers[reg_src];
+                vm->registers[reg_dest] = wrap_sub(vm->registers[reg_dest], vm->registers[reg_src]);
                 vm->pc += 3;
                 break;
             }
@@ -131,7 +140,7 @@ void run_vm(VM *vm) {
                     fprintf(stderr, "Error: Invalid register in OP_MUL.\n");
                     return;
                 }
-                vm->registers[reg_dest] *= vm->registers[reg_src];
+                vm->registers[reg_dest] = wrap_mul(vm->registers[reg_dest], vm->registers[reg_src]);
                 vm->pc += 3;
                 break;
             }
@@ -149,6 +158,10 @@ void run_vm(VM *vm) {
                 }
                 if (vm->registers[reg_src] == 0) {
                     fprintf(stderr, "Error: Division by zero in OP_DIV.\n");
+                    return;
+                }
+                if (vm->registers[reg_dest] == INT_MIN && vm->registers[reg_src] == -1) {
+                    fprintf(stderr, "Error: Integer overflow in OP_DIV.\n");
                     return;
                 }
                 vm->registers[reg_dest] /= vm->registers[reg_src];
@@ -179,7 +192,7 @@ void run_vm(VM *vm) {
                     fprintf(stderr, "Error: Invalid jump address %d in OP_JMP.\n", address);
                     return;
                 }
-                vm->pc = address;
+                vm->pc = (size_t)address;
                 break;
             }
             case OP_JMPZ: {
@@ -198,7 +211,7 @@ void run_vm(VM *vm) {
                     return;
                 }
                 if (vm->registers[reg] == 0) {
-                    vm->pc = address;
+                    vm->pc = (size_t)address;
                 } else {
                     vm->pc += 3;
                 }
@@ -219,8 +232,8 @@ void run_vm(VM *vm) {
                     return;
                 }
                 // Push return address.
-                vm->stack[vm->sp++] = vm->pc + 2;
-                vm->pc = address;
+                vm->stack[vm->sp++] = (int)(vm->pc + 2);
+                vm->pc = (size_t)address;
                 break;
             }
             case OP_RET: {
@@ -228,7 +241,12 @@ void run_vm(VM *vm) {
                     fprintf(stderr, "Error: Stack underflow in OP_RET.\n");
                     return;
                 }
-                vm->pc = vm->stack[--vm->sp];
+                int ret_addr = vm->stack[--vm->sp];
+                if (ret_addr < 0 || (size_t)ret_addr >= vm->program_size) {
+                    fprintf(stderr, "Error: Invalid return address %d in OP_RET.\n", ret_addr);
+                    return;
+                }
+                vm->pc = (size_t)ret_addr;
                 break;
             }
             case OP_CALL_OS: {

@@ -1,6 +1,7 @@
 #ifndef VM_H
 #define VM_H
 
+#include <signal.h>
 #include <stddef.h>
 
 // Increase registers and memory sizes for advanced programs.
@@ -17,6 +18,10 @@ typedef struct VM {
     size_t program_size;           // Number of ints in the loaded program.
     size_t pc;                     // Program counter.
 } VM;
+
+// Set to non-zero (e.g. from a SIGINT/SIGTERM handler) to make run_vm()
+// stop before executing its next instruction.
+extern volatile sig_atomic_t vm_stop_requested;
 
 // Function prototypes for the VM.
 void init_vm(VM *vm);
