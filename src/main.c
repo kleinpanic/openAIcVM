@@ -2,20 +2,24 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "vm.h"
 #include "opcodes.h"
 #include "os.h"
 
-// Global flags for termination and autosave request.
-volatile sig_atomic_t stop = 0;
-volatile sig_atomic_t autosave_requested = 0;
+// Global flag for an autosave request.
+static volatile sig_atomic_t autosave_requested = 0;
 
 // Signal handler to catch SIGINT/SIGTERM.
-// Sets flags so that main() can perform an autosave.
-void handle_signal(int signum) {
-    stop = 1;
+// Sets flags so that main() can perform an autosave. Only async-signal-safe
+// calls (write) are used here.
+static void handle_signal(int signum) {
+    (void)signum;
+    static const char msg[] = "\nSignal received. Autosaving state and shutting down VM...\n";
+    vm_stop_requested = 1;
     autosave_requested = 1;
-    printf("\nSignal %d received. Autosaving state and shutting down VM...\n", signum);
+    ssize_t ignored = write(STDOUT_FILENO, msg, sizeof(msg) - 1);
+    (void)ignored;
 }
 
 int main(int argc, char *argv[]) {
@@ -25,9 +29,15 @@ int main(int argc, char *argv[]) {
         reload_path[sizeof(reload_path)-1] = '\0';
     }
 
-    // Register signal handlers.
-    signal(SIGINT, handle_signal);
-    signal(SIGTERM, handle_signal);
+    // Register signal handlers. SA_RESTART is deliberately not set, so a
+    // blocking read in the nested shell is interrupted and the VM can stop.
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
 
     VM vm;
     init_vm(&vm);
@@ -56,11 +66,8 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // Run the VM. The loop allows the program to be interrupted.
-    while (!stop) {
-        run_vm(&vm);
-        break;
-    }
+    // Run the VM. run_vm() returns early if a signal sets vm_stop_requested.
+    run_vm(&vm);
 
     // If an autosave was requested (via Ctrl-C), save the OS state.
     if (autosave_requested) {

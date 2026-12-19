@@ -1,6 +1,8 @@
 # OpenAIcVM
 
-**OpenAIcVM** is an advanced C-based Virtual Machine (VM) with a fully featured, nested operating system (OS) shell. This project was created as a demonstration of the capabilities of modern AI-assisted coding—showing how iterative, detailed prompts can lead to the development of a complex, modular software system from scratch.
+[![CI](https://github.com/kleinpanic/openAIcVM/actions/workflows/ci.yml/badge.svg)](https://github.com/kleinpanic/openAIcVM/actions/workflows/ci.yml)
+
+**OpenAIcVM** is a small register-and-stack bytecode virtual machine in C with a nested, in-memory "OS" shell. It was written by ChatGPT (o3-mini-high) from a series of prompts, as an experiment in what AI-assisted coding can produce. The prompts are reproduced below.
 
 ## Disclaimer 
 
@@ -9,17 +11,128 @@ I feel this disclaimer is warranted so I can in good contious still have my bio 
 
 ## Overview
 
-OpenAIcVM supports a custom instruction set that includes arithmetic operations, branching, stack management, function calls/returns, and transitions into an interactive nested OS shell. The OS shell simulates a simple file system, supports commands such as `ls`, `mkdir`, `touch`, `cd`, `edit`, `cat`, `cp`, and even includes a "save" command to persist the current state. Additional features include:
-- **Autosave on termination:** The VM automatically saves the OS state (into a custom `.osstate` file stored in a `states` directory) when receiving termination signals (e.g., Control‑C).
-- **Reload capability:** Start the VM with a `--reload <path>` option to load a previously saved state.
-- **Control‑L support:** Typing Control‑L (or its equivalent input) clears the OS shell screen.
+When started, the VM runs a built-in demo bytecode program (the `program[]` array in `src/main.c`). That program does some arithmetic, uses the stack, calls a function, prints registers, and then executes `OP_CALL_OS`, which drops you into the nested shell. Leaving the shell with `exit` returns to the VM, which halts.
+
+The nested shell simulates a tiny file system in memory (directories and text files), with a line editor, command history and save/reload of its state to a custom `.osstate` file.
+
+## Requirements
+
+- A C11 compiler (gcc or clang)
+- `make`
+- A POSIX system (Linux, macOS, BSD): the code uses `sigaction`, `write` and `mkdir`
+
+## Build and run
+
+```bash
+make            # builds ./vm
+make test       # builds and runs the tests
+./vm            # run the demo program, then the shell
+./vm --reload states/save.osstate   # start with a saved shell state
+```
+
+Pass extra compiler flags with `EXTRA_CFLAGS`, e.g. `make EXTRA_CFLAGS=-Werror` (what CI does).
+
+Expected start of a run:
+
+```
+Register 0: 30
+Register 2: 5
+Register 0: 60
+Entering Nested OS Shell. Type 'exit' to return to VM.
+shell:/>
+```
+
+## Instruction set
+
+A program is an array of `int`s: each instruction is an opcode followed by its operands. Opcodes are defined in `include/opcodes.h`.
+
+| Value | Opcode | Operands | Effect |
+|---|---|---|---|
+| 0 | `OP_HALT` | none | Stop execution |
+| 1 | `OP_PUSH` | value | Push an immediate value onto the stack |
+| 2 | `OP_POP` | reg | Pop the top of the stack into `reg` |
+| 3 | `OP_LOAD` | reg, value | `reg = value` |
+| 4 | `OP_ADD` | dst, src | `dst = dst + src` |
+| 5 | `OP_SUB` | dst, src | `dst = dst - src` |
+| 6 | `OP_MUL` | dst, src | `dst = dst * src` |
+| 7 | `OP_DIV` | dst, src | `dst = dst / src` (integer division) |
+| 8 | `OP_PRINT` | reg | Print `Register N: value` |
+| 9 | `OP_JMP` | addr | Jump to `addr` |
+| 10 | `OP_JMPZ` | reg, addr | Jump to `addr` if `reg == 0` |
+| 11 | `OP_CALL` | addr | Push the return address and jump to `addr` |
+| 12 | `OP_RET` | none | Pop the return address and jump to it |
+| 13 | `OP_CALL_OS` | none | Run the nested OS shell until `exit` |
+
+Addresses are indexes into the program array. The VM has 16 registers (`R0`-`R15`), a 512-entry stack shared by `PUSH`/`POP` and `CALL`/`RET`, and room for 2048 program ints (`include/vm.h`). Arithmetic wraps on overflow.
+
+Any runtime error (bad register, out-of-range jump or return address, stack overflow/underflow, division by zero, `INT_MIN / -1`, missing operand, unknown opcode) prints `Error: ...` to stderr and stops the program.
+
+### Running your own program
+
+There is no bytecode file loader: the program is compiled in. Edit the `program[]` array in `src/main.c` and run `make`. For example, this prints `Register 1: 15` (sum of 5..1):
+
+```c
+int program[] = {
+    OP_LOAD, 0, 5,     //  0: R0 = 5 (counter)
+    OP_LOAD, 1, 0,     //  3: R1 = 0 (sum)
+    OP_LOAD, 2, 1,     //  6: R2 = 1
+    OP_JMPZ, 0, 20,    //  9: if R0 == 0 goto 20
+    OP_ADD, 1, 0,      // 12: R1 += R0
+    OP_SUB, 0, 2,      // 15: R0 -= 1
+    OP_JMP, 9,         // 18: loop
+    OP_PRINT, 1,       // 20
+    OP_HALT            // 22
+};
+```
+
+## Nested OS shell
+
+| Command | Effect |
+|---|---|
+| `help` | List commands |
+| `exit` | Leave the shell and return to the VM |
+| `ls` | List the current directory |
+| `mkdir <name>` / `rmdir <name>` | Create / remove an (empty) directory |
+| `touch <name>` / `rm <name>` | Create / remove a file |
+| `cp <src> <dest>` | Copy a file within the current directory |
+| `edit <name>` | Line editor (creates the file if needed); type lines, end with a single `.` line. Replaces the file's content |
+| `cat <name>` | Show a file |
+| `cd <name>` | Change directory (`..` for parent, `/` for root) |
+| `pwd` | Print the working directory |
+| `history` | Show the last 16 commands |
+| `up` | Re-run the previous command (stand-in for the up arrow) |
+| `echo <text>` | Print text |
+| `save [file]` | Save the shell state (default `states/save.osstate`) |
+
+Ctrl-L followed by Enter clears the screen. Ctrl-D (end of input) leaves the shell.
+
+Limits (`src/os.c`): 64 file system nodes in total (slots are not reused after `rm`/`rmdir`), 16 entries per directory, names up to 31 characters, files up to 1023 bytes, input lines up to 127 characters.
+
+### Saving and reloading
+
+Ctrl-C (SIGINT) or SIGTERM stops the VM and autosaves the shell state to `states/save.osstate` (the `states/` directory is created if needed). Start with `./vm --reload <file>` to restore a saved state the first time the shell is entered; an invalid or corrupt file is rejected and a fresh file system is used instead.
+
+The `.osstate` format is the magic `OSSTATE`, then a version number (1), the node count, the current directory and the raw node table, in the machine's native byte order and struct layout, so state files are not portable between architectures.
+
+## Project structure
+
+```
+include/opcodes.h   instruction set
+include/vm.h        VM structure and API
+include/os.h        nested shell and state save/load API
+src/main.c          entry point: demo program, signal handling, --reload
+src/vm.c            bytecode interpreter
+src/os.c            nested shell and in-memory file system
+tests/test_vm.c     unit tests for the interpreter
+tests/run_shell_test.sh  end-to-end test of the binary and shell
+```
 
 ## Purpose
 
 The main purpose of OpenAIcVM is to test and showcase the capabilities of a coding AI - ChatGPT o3-mini-high. In this project:
 - Detailed, iterative prompts were used to guide the design and implementation.
 - New features and improvements were added progressively, illustrating how an AI can respond to and incorporate feedback.
-- The project highlights modular design principles, robust error handling, and advanced functionality using only standard C (C11).
+- The project highlights modular design principles, robust error handling, and advanced functionality using standard C (C11) plus a few POSIX calls.
 
 ## Conversation Summary and Analysis
 
@@ -31,34 +144,6 @@ Throughout our conversation, the user guided the project with a series of detail
 - **Meta Discussion:** Finally, the user requested a README to explain the project purpose and reflect on the iterative process.
 
 This process illustrates the potential of AI-assisted programming. While internal conversation details and prompts remain confidential, the evolution of OpenAIcVM—from a simple virtual machine to a feature-rich system—is a testament to the dynamic interaction between user guidance and AI-generated code.
-
-## Build and Run Instructions
-
-To compile the project:
-
-```bash
-make
-```
-
-To run the VM:
-
-```bash
-./vm [--reload <path-to-state-file>]
-```
-
-## Project Structure
-
-```
-project/
-├── include/
-│   ├── opcodes.h    // Definition of the custom instruction set.
-│   ├── os.h         // Interface for the nested OS shell and state management.
-│   └── vm.h         // VM structure and function prototypes.
-└── src/
-    ├── main.c       // Main entry point, signal handling, and program loop.
-    ├── os.c         // Implementation of the nested OS shell and file system.
-    └── vm.c         // Implementation of the virtual machine.
-```
 
 ## Prompts used: 
 - Start Prompt (1): 
@@ -174,13 +259,9 @@ make: *** [Makefile:11: vm] Error 1 also make sure that the main.c handles contr
 Okay thats perfect it compiles. I have one last request for the shell. I would like to add support for control L to clear the inside screen (ie trap it), and add 1 more command and add the supporting functionality to "save" the operating system and the state that the user left it in. Like add a flag to the vm like --reload <path to file>. Make a custom file type for this save like entirely your own idea. Additionally change the control C functionality to autosave as well and by default it should save and make a directory called states where it should save the custom os file type that you make. 
 ```
 
-## LICENSE 
+## License
 
-Fucking chatgpt wrote this entire program except for the readme. Fuck OpenAI but this model is pretty impressive. 
-Do whatever the fuck you want with this code. There is no need for a license agreement bc this isn't mine by nature. 
-As god is my witness I am sure this repo will somehow indept my soul to OpenAI and I am sure they will come to collect. 
-Propriatary software - especially that not made by a human is fucking stupid. You heard it here first. 
-
+GPL-3.0. See [LICENSE](LICENSE).
 
 ## Some Beautiful ASCII text to express my love of OpenAI
 ```txt 

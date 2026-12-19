@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build with -Werror
+        run: make CC=${{ matrix.cc }} EXTRA_CFLAGS=-Werror
+      - name: Test
+        run: make CC=${{ matrix.cc }} EXTRA_CFLAGS=-Werror test
+      - name: Test with AddressSanitizer and UBSan
+        run: |
+          make clean
+          make CC=${{ matrix.cc }} EXTRA_CFLAGS="-Werror -g -fsanitize=address,undefined -fno-sanitize-recover=all" test
+      - name: Shellcheck test script
+        if: matrix.cc == 'gcc'
+        run: shellcheck tests/run_shell_test.sh
